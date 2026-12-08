@@ -18,6 +18,7 @@ from collections.abc import Callable
 
 import numpy as np
 import importlib.util
+import os
 import warnings
 
 if importlib.util.find_spec("cupy") is not None:
@@ -149,7 +150,7 @@ class Submission(Algorithm):
         seed: int = 42,
         do_torch_convolution: bool = True,
         use_voi_kernels: bool = True,
-        compute_objective: bool = True,
+        compute_objective: bool | None = None,
         **kwargs,
     ):
         """better pre-conditioned SVRG for PETRIC
@@ -188,9 +189,12 @@ class Submission(Algorithm):
             print verbose outout, by default False
         seed : int, optional
             seed for numpy random generator (used to choose subsets), by default 1
-        compute_objective : bool, optional
+        compute_objective : bool | None, optional
             compute the MAP objective in `update_objective` (one extra forward projection each time,
-            not counted in `data_passes`); if False, 0 is logged as before, by default True
+            not counted in `data_passes`); if False, 0 is logged as before.
+            By default (None) it is computed unless `update_objective_interval` is the PETRIC
+            sentinel (max int32), because CIL also evaluates the objective once at the start of `run`,
+            which would otherwise add a full forward projection to the timed PETRIC run.
         """
 
 
@@ -268,6 +272,11 @@ class Submission(Algorithm):
         )
         self._full_prior_fct = data.prior
         self.dataset = data
+        if compute_objective is None:
+            compute_objective = (
+                update_objective_interval is None
+                or update_objective_interval < np.iinfo(np.int32).max
+            )
         self._compute_objective = compute_objective
 
         # cost accounting: one subset gradient evaluation = 1/num_subsets of a data pass
@@ -341,8 +350,9 @@ class Submission(Algorithm):
 
     @property
     def data_passes(self) -> float:
-        """Projector work so far, in passes over the whole data set.
+        """Projector work of the iterations so far, in passes over the whole data set.
 
+        Set-up work (the sensitivity back projection and partitioner set-up in `__init__`) is not counted.
         A full SVRG gradient refresh costs 1 pass and each subset update 1/num_subsets,
         so with a refresh every epoch one epoch costs about 2 passes.
         Objective evaluations (`update_objective`) are not counted: they are for monitoring only.
@@ -494,8 +504,8 @@ class Submission(Algorithm):
         """Append the MAP objective (to be maximised): sum of subset log-likelihoods minus the full prior.
 
         Costs one forward projection of all data, so it only runs every `update_objective_interval`
-        iterations. petric.py sets that interval to the maximum int, so PETRIC timing is unaffected.
-        Not counted in `data_passes`.
+        iterations (and once at the start of `run`). It is off by default when petric.py sets that
+        interval to the maximum int, so PETRIC timing is unaffected. Not counted in `data_passes`.
         """
         if not self._compute_objective:
             self.loss.append(0)
@@ -511,6 +521,8 @@ class Submission(Algorithm):
         self._subset_number_list = tmp.tolist()
 
 
-# DataPassLogger writes data_passes_<dataset>.csv (data passes + PETRIC metrics per iteration)
-submission_callbacks = [DataPassLogger()]
+# DataPassLogger writes data_passes_<dataset>.csv (data passes + PETRIC metrics per iteration).
+# Opt-in via PETRIC_LOG_DATA_PASSES=1: it runs before petric's MetricsWithTimeout, so its per-iteration
+# metric evaluation would otherwise be counted in the PETRIC wall-clock time.
+submission_callbacks = [DataPassLogger()] if os.getenv("PETRIC_LOG_DATA_PASSES") else []
 # submission_callbacks = [MaxIteration(660)]

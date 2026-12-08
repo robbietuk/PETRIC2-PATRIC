@@ -13,6 +13,9 @@ Usage (in main.py)::
     from benchmarking import DataPassLogger
     submission_callbacks = [DataPassLogger()]
 
+main.py only registers it when the environment variable ``PETRIC_LOG_DATA_PASSES`` is set,
+because submission callbacks run inside the PETRIC timing.
+
 An algorithm is supported if it exposes ``data_passes`` (float), ``epoch`` (int)
 and ``dataset`` (the PETRIC ``Dataset``). Each run writes
 ``<outdir>/data_passes_<dataset>.csv`` with one row per logged iteration:
@@ -20,6 +23,7 @@ iteration, epoch, data passes, the PETRIC metrics and whether all of them are
 under threshold. ``passes_to_threshold`` reads that file back.
 """
 import csv
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -70,7 +74,7 @@ class DataPassLogger(callbacks.Callback):
         super().__init__(verbose)
         self.outdir = outdir
         self.interval = interval
-        self._algo_id = None
+        self._algo_ref = None
         self._file = None
 
     def _start(self, algo):
@@ -89,10 +93,12 @@ class DataPassLogger(callbacks.Callback):
         self._csv = csv.writer(self._file)
         keys = self._metrics.keys() if self._metrics else []
         self._csv.writerow(["iteration", "epoch", "data_passes", *keys, "all_under_threshold"])
-        self._algo_id = id(algo)
+        self._algo_ref = weakref.ref(algo)
 
     def __call__(self, algo):
-        if id(algo) != self._algo_id:
+        # compare identity via a weak reference: `id()` can be reused by a new algorithm
+        # once the previous one is deleted (as petric.py does between data sets)
+        if self._algo_ref is None or self._algo_ref() is not algo:
             self._start(algo)
         if algo.iteration % self.interval and algo.iteration != algo.max_iteration:
             return

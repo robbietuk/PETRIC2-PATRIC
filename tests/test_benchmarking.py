@@ -54,9 +54,10 @@ class FakeAlgo:
 
     @property
     def data_passes(self):
-        # SVRG with a full gradient refresh at the start of each epoch
-        full = self.epoch + 1
-        subset = self.iteration - full + 1
+        # as main.Submission after `iteration` updates: the first update of each epoch is a full
+        # gradient refresh (num_subsets subset gradients), every other update one subset gradient
+        full = -(-self.iteration // self.num_subsets)
+        subset = self.iteration - full
         return (full * self.num_subsets + subset) / self.num_subsets
 
 
@@ -81,8 +82,8 @@ def test_logger_and_passes_to_threshold(tmp_path):
     logger._file.close()
     csv_file = tmp_path / "data_passes_Fake_Dataset.csv"
     assert csv_file.is_file()
-    # iteration 12 with 4 subsets: 4 full refreshes (16 subset grads) + 9 subset updates = 25/4 passes
-    assert passes_to_threshold(csv_file) == pytest.approx(6.25)
+    # iteration 12 with 4 subsets: 3 full refreshes (12 subset grads) + 9 subset updates = 21/4 passes
+    assert passes_to_threshold(csv_file) == pytest.approx(5.25)
 
 
 def test_never_converges(tmp_path):
