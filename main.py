@@ -18,6 +18,7 @@ from collections.abc import Callable
 
 import numpy as np
 import importlib.util
+import os
 import warnings
 
 if importlib.util.find_spec("cupy") is not None:
@@ -32,6 +33,7 @@ from array_api_compat import to_device
 from rdp import RDP
 
 from petric import Dataset
+from benchmarking import DataPassLogger
 import torch
 import torch.nn.functional as F
 from scipy.ndimage import correlate
@@ -46,6 +48,17 @@ def get_divisors(n):
             divisors.add(i)
             divisors.add(n // i)
     return sorted(divisors)
+
+
+def make_scaled_prior_copy(prior, kappa, initial_image, scale: float):
+    """Return a new RDP with the same settings as `prior` and penalisation factor multiplied by `scale`."""
+    new_prior = type(prior)()
+    new_prior.set_epsilon(prior.get_epsilon())
+    new_prior.set_gamma(prior.get_gamma())
+    new_prior.set_penalisation_factor(prior.get_penalisation_factor() * scale)
+    new_prior.set_kappa(kappa)
+    new_prior.set_up(initial_image)
+    return new_prior
 
 
 def step_size_rule_1(update: int) -> float:
@@ -137,6 +150,7 @@ class Submission(Algorithm):
         seed: int = 42,
         do_torch_convolution: bool = True,
         use_voi_kernels: bool = True,
+        compute_objective: bool | None = None,
         **kwargs,
     ):
         """better pre-conditioned SVRG for PETRIC
@@ -175,6 +189,12 @@ class Submission(Algorithm):
             print verbose outout, by default False
         seed : int, optional
             seed for numpy random generator (used to choose subsets), by default 1
+        compute_objective : bool | None, optional
+            compute the MAP objective in `update_objective` (one extra forward projection each time,
+            not counted in `data_passes`); if False, 0 is logged as before.
+            By default (None) it is computed unless `update_objective_interval` is the PETRIC
+            sentinel (max int32), because CIL also evaluates the objective once at the start of `run`,
+            which would otherwise add a full forward projection to the timed PETRIC run.
         """
 
 
@@ -244,11 +264,23 @@ class Submission(Algorithm):
 
         penalization_factor = data.prior.get_penalisation_factor()
 
-        # WARNING: modifies prior strength with 1/num_subsets (as currently needed for BSREM implementations)
-        data.prior.set_penalisation_factor(penalization_factor / self._num_subsets)
-        data.prior.set_up(data.OSEM_image)
+        # Subset prior with strength 1/num_subsets of the full prior.
+        # Built as a copy so that `data.prior` is left untouched: rescaling it in place
+        # would give any later algorithm run on the same `data` the wrong prior strength.
+        self._subset_prior_fct = make_scaled_prior_copy(
+            data.prior, data.kappa, data.OSEM_image, 1 / self._num_subsets
+        )
+        self._full_prior_fct = data.prior
+        self.dataset = data
+        if compute_objective is None:
+            compute_objective = (
+                update_objective_interval is None
+                or update_objective_interval < np.iinfo(np.int32).max
+            )
+        self._compute_objective = compute_objective
 
-        self._subset_prior_fct = data.prior
+        # cost accounting: one subset gradient evaluation = 1/num_subsets of a data pass
+        self._subset_gradient_evaluations = 0
 
         self._adjoint_ones = self.x.get_uniform_copy(0)
 
@@ -315,6 +347,17 @@ class Submission(Algorithm):
     def epoch(self) -> int:
         """Return the current epoch number"""
         return self._update // self._num_subsets
+
+    @property
+    def data_passes(self) -> float:
+        """Projector work of the iterations so far, in passes over the whole data set.
+
+        Set-up work (the sensitivity back projection and partitioner set-up in `__init__`) is not counted.
+        A full SVRG gradient refresh costs 1 pass and each subset update 1/num_subsets,
+        so with a refresh every epoch one epoch costs about 2 passes.
+        Objective evaluations (`update_objective`) are not counted: they are for monitoring only.
+        """
+        return self._subset_gradient_evaluations / self._num_subsets
 
     def calc_precond(
         self,
@@ -383,6 +426,8 @@ class Submission(Algorithm):
             )
             self._summed_subset_gradients += self._subset_gradients[i]
 
+        self._subset_gradient_evaluations += self._num_subsets
+
     def update(self):
         """perform a single pre-conditioned SVRG update (iteration) step"""
 
@@ -412,6 +457,7 @@ class Submission(Algorithm):
                 print(f" {self._update}, {self.subset}, subset gradient update")
 
             subset_prior_gradient = self._subset_prior_fct.gradient(self.x)
+            self._subset_gradient_evaluations += 1
 
             # remember that the objective has to be maximized
             # posterior = log likelihood - log prior ("minus" instead of "plus"!)
@@ -455,12 +501,17 @@ class Submission(Algorithm):
         self._update += 1
 
     def update_objective(self) -> None:
-        """
-        NB: The objective value is not required by OSEM nor by PETRIC, so this returns `0`.
-        NB: It should be `sum(prompts * log(acq_model.forward(self.x)) - self.x * sensitivity)` across all subsets.
-        """
+        """Append the MAP objective (to be maximised): sum of subset log-likelihoods minus the full prior.
 
-        self.loss.append(0)
+        Costs one forward projection of all data, so it only runs every `update_objective_interval`
+        iterations (and once at the start of `run`). It is off by default when petric.py sets that
+        interval to the maximum int, so PETRIC timing is unaffected. Not counted in `data_passes`.
+        """
+        if not self._compute_objective:
+            self.loss.append(0)
+            return
+        log_likelihood = sum(f(self.x) for f in self._subset_likelihood_funcs)
+        self.loss.append(log_likelihood - self._full_prior_fct(self.x))
 
     def create_subset_number_list(self) -> None:
         """create a list of all subset numbers (in shuffled order)"""
@@ -470,5 +521,8 @@ class Submission(Algorithm):
         self._subset_number_list = tmp.tolist()
 
 
-submission_callbacks = []
+# DataPassLogger writes data_passes_<dataset>.csv (data passes + PETRIC metrics per iteration).
+# Opt-in via PETRIC_LOG_DATA_PASSES=1: it runs before petric's MetricsWithTimeout, so its per-iteration
+# metric evaluation would otherwise be counted in the PETRIC wall-clock time.
+submission_callbacks = [DataPassLogger()] if os.getenv("PETRIC_LOG_DATA_PASSES") else []
 # submission_callbacks = [MaxIteration(660)]
